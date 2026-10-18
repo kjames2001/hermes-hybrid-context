@@ -97,17 +97,23 @@ def _excerpt(content: str) -> str:
 
 def _header(handle: str, tool_name: str, original_len: int) -> str:
     return (f"[ObservationPack: handle={handle} tool={tool_name} original_len={original_len}]\n"
-            f"Use the obs_recall tool with this handle to retrieve exact content.\n"
-            f"The first {FULL_SENDS_BEFORE_PROJECTION} times this result appeared, it was sent "
-            f"in full. It is now packed to save context.")
+            f"This {tool_name} result was shortened to its first {HEAD_CHARS} and last {TAIL_CHARS} "
+            f"characters after being sent in full {FULL_SENDS_BEFORE_PROJECTION} times. If you need "
+            f"anything from the omitted middle, call obs_recall(handle=\"{handle}\", offset=N) instead "
+            f"of re-running the {tool_name} call or guessing.")
 
 
 _OBS_RECALL_SCHEMA = {
     "name": "obs_recall",
     "description": (
-        "Retrieve exact content from an archived tool result by its handle. Use this when you "
-        "need the full content of a packed observation (a large tool output replaced with an "
-        "ObservationPack handle). Returns content from the given offset, up to limit characters."
+        "Read back the exact full text of a tool result that was shortened to save context. "
+        "Shortened results begin with '[ObservationPack: handle=<16 hex chars> ...]' and show only "
+        "a head and tail excerpt. Use this when you need content from the omitted middle (exact "
+        "lines, values, paths, errors) instead of re-running the original tool call, which may "
+        "be slow, have side effects, or return different output now. Page through long results "
+        "with offset (has_more in the reply says whether more remains). Do not use it for results "
+        "that were never shortened, or for older conversation turns removed by compaction; use "
+        "session_search for those."
     ),
     "parameters": {
         "type": "object",
