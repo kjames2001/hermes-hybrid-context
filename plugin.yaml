@@ -1,0 +1,10 @@
+name: hybrid-context
+version: 0.1.0
+description: "Context engine: ObservationPack tool-result packing on every model, plus vcc no-LLM compaction on local endpoints and the stock LLM summary on cloud ones."
+author: kjames2001
+license: MIT
+homepage: https://github.com/kjames2001/hermes-hybrid-context
+provides_tools:
+  - obs_recall
+provides_hooks: []
+requires_env: []
