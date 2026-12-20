@@ -181,8 +181,8 @@ class HybridEngine(VccEngine):
 
     # ── Session ────────────────────────────────────────────────────────
 
-    def bind_session_state(self, session_db: Any = None, session_id: str = "") -> None:
-        super().bind_session_state(session_db=session_db, session_id=session_id)
+    def bind_session_state(self, session_db: Any = None, session_id: str = "", *, persistence: Any = None) -> None:
+        super().bind_session_state(session_db=session_db, session_id=session_id, persistence=persistence)
         self._obs_session_id = session_id or ""
         self._obs_send_counts.clear()
         self._obs_archived.clear()
