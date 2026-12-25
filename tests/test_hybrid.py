@@ -100,9 +100,11 @@ def test_obs_pack_projection_and_recall():
     e = make(LOCAL)
     big = "HEAD-MARK" + "x" * 9000 + "TAIL-MARK"
     req = _req(big)
-    assert e.select_context(req) is None          # send 1: full
-    assert e.select_context(req) is None          # send 2: full
-    out = e.select_context(req)                   # send 3: packed
+    # Single distinct oversized block: ReFold horizon gives it
+    # FULL_SENDS_BEFORE_PROJECTION + REFOLD_KEEP_RECENT full sends first.
+    for _ in range(hyb.FULL_SENDS_BEFORE_PROJECTION + hyb.REFOLD_KEEP_RECENT):
+        assert e.select_context(req) is None          # sends 1..5: full
+    out = e.select_context(req)                   # send 6: packed
     assert out is not None and req[2]["content"] == big     # input never mutated
     packed = out[2]["content"]
     assert packed.startswith("[ObservationPack:") and "HEAD-MARK" in packed and "TAIL-MARK" in packed
@@ -121,7 +123,7 @@ def test_recall_survives_session_rotation():
     e = make(LOCAL)
     big = "y" * 5000
     req = _req(big)
-    for _ in range(3):
+    for _ in range(6):  # ReFold horizon: 2 + keep_recent full sends, then fold
         out = e.select_context(req)
     handle = out[2]["content"].split("handle=")[1].split()[0]
     e.bind_session_state(session_db=None, session_id="s-rotated")
@@ -131,3 +133,84 @@ def test_recall_survives_session_rotation():
 def test_status():
     st = make(LOCAL).get_status()
     assert st["hybrid_route"] == "vcc (local)" and "obs_pack_archived" in st and "vcc_runs" in st
+    assert st["refold_keep_recent"] == 3 and st["obs_pack_distinct"] == 0
+
+
+def _multi_req(bigs, user="go"):
+    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": user}]
+    for i, big in enumerate(bigs):
+        msgs.append({"role": "tool", "tool_call_id": f"t{i}", "name": "terminal", "content": big})
+    return msgs
+
+
+def test_fold_eligible_horizon_unit():
+    order = ["a", "b", "c", "d"]
+    assert hyb._fold_eligible(3, order, "a")        # oldest, beyond keep-recent 3
+    assert not hyb._fold_eligible(3, order, "d")    # most recent stays full
+    assert not hyb._fold_eligible(2, order, "a")    # not yet seen full twice
+    assert not hyb._fold_eligible(5, ["a"], "a")    # single distinct: needs > 2+3
+    assert hyb._fold_eligible(6, ["a"], "a")
+
+
+def test_refold_keep_recent_horizon():
+    e = make(LOCAL)
+    bigs = [f"MARK-{i}-" + chr(ord("a") + i) * 5000 for i in range(4)]
+    req = _multi_req(bigs)
+    assert e.select_context(req) is None
+    assert e.select_context(req) is None
+    out = e.select_context(req)
+    assert out is not None
+    assert out[2]["content"].startswith("[ObservationPack:")   # oldest folds first
+    assert out[3]["content"] == bigs[1] and out[5]["content"] == bigs[3]  # recent 3 stay full
+    assert e.get_status()["obs_pack_distinct"] == 4
+
+
+def test_refold_stride_defers_folds():
+    e = make(LOCAL)
+    bigs = [f"S{i}-" + chr(ord("a") + i) * 5000 for i in range(7)]
+    req = _multi_req(bigs)
+    e.select_context(req)
+    e.select_context(req)
+    out = e.select_context(req)
+    packed = [m for m in out if m["content"].startswith("[ObservationPack:")]
+    assert len(packed) == hyb.REFOLD_STRIDE  # 4 eligible, only stride 3 fold per pass
+    assert out[5]["content"] == bigs[3]      # first deferred fold stays full this pass
+
+
+def test_deloop_canonical_dedup():
+    assert hyb._canonicalize("a\r\nb  \r\n\r\n\r\nc") == hyb._canonicalize("a\nb\n\nc")
+    e = make(LOCAL)
+    base = "HEAD-MARK\n" + "q" * 5000 + "\nTAIL-MARK"
+    noisy = base.replace("\n", "\r\n") + "\r\n\r\n\r\n"
+    req = _req(base)
+    e.select_context(req)
+    e.select_context(_req(noisy))
+    assert len(e._obs_order) == 1 and e._obs_archived == {hyb._make_handle(hyb._canonicalize(base))}
+    assert e.get_status()["obs_pack_dedup_hits"] >= 1
+    # recall returns the canonical text, not the whitespace-noise variant
+    r = json.loads(e.handle_tool_call("obs_recall", {"handle": e._obs_order[0]}))
+    assert r["total_length"] == len(hyb._canonicalize(base))
+
+
+def test_query_guard_blocks_fold():
+    e = make(LOCAL)
+    big = "zebraquill parser tokenizer module " * 200  # > 4096, hits query terms
+    req = _multi_req([big], user="inspect the zebraquill parser module and its tokenizer")
+    for _ in range(6):
+        assert e.select_context(req) is None
+    assert e.get_status()["obs_pack_query_guarded"] >= 1
+    out = e.select_context(_multi_req([big], user="go"))
+    assert out is not None and out[2]["content"].startswith("[ObservationPack:")
+
+
+def test_symbol_lines_survive_in_fold():
+    e = make(LOCAL)
+    big = ("x" * 2048 + "\ndef secret_function():\nclass SecretThing:\n"
+           + "y" * 3000 + "TAIL-MARK")
+    req = _req(big)
+    for _ in range(5):
+        assert e.select_context(req) is None
+    out = e.select_context(req)
+    assert out is not None
+    assert "[symbol lines from omitted middle" in out[2]["content"]
+    assert "def secret_function():" in out[2]["content"] and "class SecretThing:" in out[2]["content"]

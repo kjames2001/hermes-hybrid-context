@@ -2,7 +2,7 @@
 
 A context engine for [Hermes Agent](https://github.com/NousResearch/hermes-agent) that combines two ideas:
 
-1. **ObservationPack, on every model.** Tool results of 4 KB or more are saved to disk. After the model has seen one in full twice, the request keeps only a header, the first 2,048 characters and the last 1,536 characters. The `obs_recall` tool pages the exact original back. Stored conversation history is never changed; only the outgoing request is.
+1. **ObservationPack, on every model.** Tool results of 4 KB or more are saved to disk. Folding is ReFold-style: once more than 3 distinct oversized results exist, only results outside the 3 most recently first-seen may fold, after the model has seen each in full twice; a lone oversized result gets 3 extra full sends before folding. Folding is DeLoop-style: results are archived by a canonical hash (CRLF, trailing whitespace, and blank-line runs normalized), so whitespace-noise duplicates share one handle and one archive file. A fold keeps a header, the first 2,048 characters, the last 1,536 characters, and up to 20 structural symbol lines from the omitted middle. At most 3 folds happen per request pass. A query guard never folds a result that overlaps the latest user message. The `obs_recall` tool pages the exact canonical original back. Stored conversation history is never changed; only the outgoing request is.
 2. **Compaction routed by endpoint.** When the conversation has to be summarized:
    - **Local endpoint** (loopback, RFC-1918, Tailscale CGNAT, bare hostnames, as decided by Hermes's own `is_local_endpoint`): the summary is the deterministic [vcc](https://github.com/danbiocchi/hermes-vcc-engine) projection. It makes no model call and finishes in milliseconds instead of the minutes a local 27B model can take.
    - **Any other endpoint:** the stock Hermes LLM summary runs unchanged.
@@ -32,7 +32,7 @@ When `context.engine` is set, Hermes adds the `context_engine` toolset to every 
 
 - The `compression:` section of `config.yaml` (threshold, protect_first_n, protect_last_n, ...) is honoured as usual.
 - vcc options go under `context.vcc`: `budget_ratio` (default 0.06), `min_budget_tokens` (1500), `max_budget_tokens` (8000), `fallback_to_llm` (true), `fast_anchors` (true).
-- Archives are written to `~/.hermes/obs-pack/<session_id>/<sha256-16>.txt`. Files older than 30 days are deleted once per process.
+- Archives are written to `~/.hermes/obs-pack/<session_id>/<canonical sha256-16>.txt`. Files older than 30 days are deleted once per process. ReFold constants (`REFOLD_KEEP_RECENT`, `REFOLD_STRIDE`, `SYMBOL_BUDGET_LINES`, query-guard thresholds) are module constants in `engine.py`, not config keys, in this first version.
 
 ## Verify
 
@@ -63,6 +63,7 @@ The tests cover:
 - the auxiliary-window cap applying only on the cloud route;
 - packing and paged recall, including path-traversal rejection;
 - recall across session-id rotation;
+- the ReFold keep-recent horizon, stride deferral, DeLoop canonical dedup, query guard, and symbol lines in folds;
 - the status fields.
 
 The tests make no network calls.
@@ -71,6 +72,7 @@ The tests make no network calls.
 
 - **ObservationPack** design: NVIDIA [SoL-Pi](https://github.com/NVlabs/SoL-Pi) (MIT), V2 settings.
 - **vcc** projection: [hermes-vcc-engine](https://github.com/danbiocchi/hermes-vcc-engine) by danbiocchi (Apache-2.0), vendored unmodified under `vcc/` at commit `31ee4fe` (v0.4.1). See `vcc/LICENSE` and `vcc/NOTICE`.
+- **ReFold / DeLoop mechanisms** (keep-recent folding, canonical-hash dedup, symbol-preserving stubs, query guard): [sfoltire](https://github.com/jonidimo/sfoltire) by jonidimo (AGPL-3.0-only), reimplemented in Python; mechanisms only, no sfoltire code copied.
 - [Hermes Agent](https://github.com/NousResearch/hermes-agent) by Nous Research (MIT).
 
 ## License

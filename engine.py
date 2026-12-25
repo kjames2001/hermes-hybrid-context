@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -25,6 +26,29 @@ TAIL_CHARS = 1536
 FULL_SENDS_BEFORE_PROJECTION = 2
 ARCHIVE_MAX_AGE_DAYS = 30
 
+# ReFold / DeLoop constants (adapted from jonidimo/sfoltire, AGPL-3.0-only;
+# mechanisms only, reimplemented in Python for this MIT plugin).
+REFOLD_KEEP_RECENT = 3        # distinct oversized blocks kept full by recency horizon
+REFOLD_STRIDE = 3             # max folds per select_context pass (prefix-cache churn guard)
+SYMBOL_BUDGET_LINES = 20      # structural lines kept from the omitted middle of a fold
+QUERY_GUARD_MIN_TERMS = 2     # distinct latest-user terms that must appear in a block
+QUERY_GUARD_MIN_OVERLAP = 0.20  # ...and cover at least this share of the query terms
+_QUERY_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "please", "this", "that", "from", "into",
+    "what", "when", "where", "which", "your", "you", "are", "was", "were",
+    "can", "could", "should", "would", "have", "has", "had", "not", "but",
+    "all", "any", "use", "using", "used", "get", "got", "set", "now",
+})
+_SYMBOL_PATTERNS = (
+    re.compile(r"^\s*(def |class |async def |fn |pub |export |function )"),
+    re.compile(r"^\s*(import |from \S+ import |#include |use \S+;)"),
+    re.compile(r"^\s*\"[^\"]+\"\s*:"),                       # JSON keys
+    re.compile(r"^\s*[-*]\s+\[[\sx]\]"),                     # task-list lines
+    re.compile(r"^\s*(const |let |var )\w+\s*="),
+    re.compile(r"^\s*@\w+"),                                 # decorators / annotations
+    re.compile(r"^\s*#{1,4}\s+\S"),                          # markdown headings
+)
+
 
 # ─── Archive helpers ──────────────────────────────────────────────────
 
@@ -41,6 +65,68 @@ def _archive_path(session_id: str, handle: str) -> Path:
 
 def _make_handle(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _canonicalize(content: str) -> str:
+    """DeLoop canonical form: CRLF/CR -> LF, trailing whitespace stripped per
+    line, runs of 3+ blank lines collapsed to one blank line, outer whitespace
+    stripped. Two tool results differing only in such noise share one handle
+    and one archive file, so repeated identical output folds once."""
+    text = content.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip() for line in text.split("\n")]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def _symbol_lines(content: str, limit: int = SYMBOL_BUDGET_LINES) -> List[str]:
+    """Structural lines (defs, imports, JSON keys, headings, ...) from the
+    omitted middle of a fold, so the model keeps structural knowledge without
+    the full text. Deduped, order-preserving, each line truncated to 120 chars."""
+    seen: set[str] = set()
+    out: List[str] = []
+    for line in content.split("\n"):
+        stripped = line.strip()
+        if not stripped or stripped in seen:
+            continue
+        if any(p.match(line) for p in _SYMBOL_PATTERNS):
+            seen.add(stripped)
+            out.append(stripped[:120])
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _query_terms(text: str) -> List[str]:
+    """Content words of a user message: lowercase, length >= 3, stopwords out."""
+    terms = [t for t in re.findall(r"[a-z0-9_][a-z0-9_-]*", text.lower())
+             if len(t) >= 3 and t not in _QUERY_STOPWORDS]
+    # de-duplicate, preserve order
+    return list(dict.fromkeys(terms))
+
+
+def _overlaps_query(content: str, terms: List[str]) -> bool:
+    """Query guard: a block touching the latest user message is not folded.
+    Requires at least QUERY_GUARD_MIN_TERMS distinct terms present as words,
+    covering QUERY_GUARD_MIN_OVERLAP of the query's content words."""
+    if len(terms) < QUERY_GUARD_MIN_TERMS:
+        return False
+    lowered = content.lower()
+    hits = sum(1 for t in terms if re.search(rf"\b{re.escape(t)}\b", lowered))
+    return hits >= QUERY_GUARD_MIN_TERMS and hits / len(terms) >= QUERY_GUARD_MIN_OVERLAP
+
+
+def _fold_eligible(count: int, order: List[str], handle: str,
+                   keep_recent: int = REFOLD_KEEP_RECENT) -> bool:
+    """ReFold recency horizon. Once more than keep_recent distinct oversized
+    blocks exist, only blocks outside the keep_recent most recently first-seen
+    may fold (after FULL_SENDS_BEFORE_PROJECTION full sends). With few
+    distinct blocks, a handle must also survive keep_recent extra full sends
+    before folding, so the only big result in a session still folds eventually
+    instead of staying full forever."""
+    if count <= FULL_SENDS_BEFORE_PROJECTION:
+        return False
+    if len(order) > keep_recent:
+        return handle not in order[-keep_recent:]
+    return count > FULL_SENDS_BEFORE_PROJECTION + keep_recent
 
 
 def _archive(session_id: str, handle: str, content: str) -> bool:
@@ -89,17 +175,28 @@ def _prune_old_archives() -> None:
 def _excerpt(content: str) -> str:
     if len(content) <= HEAD_CHARS + TAIL_CHARS:
         return content
+    middle = content[HEAD_CHARS:len(content) - TAIL_CHARS] if TAIL_CHARS else content[HEAD_CHARS:]
     omitted = len(content) - HEAD_CHARS - TAIL_CHARS
+    symbols = _symbol_lines(middle)
+    symbol_block = ""
+    if symbols:
+        symbol_block = ("\n\n[symbol lines from omitted middle — "
+                        "structural only, full text via obs_recall]\n"
+                        + "\n".join("│ " + s for s in symbols))
     return (content[:HEAD_CHARS]
-            + f"\n\n[... {omitted} chars omitted — use obs_recall to retrieve exact pages ...]\n\n"
+            + f"\n\n[... {omitted} chars omitted — use obs_recall to retrieve exact pages ...]"
+            + symbol_block
+            + "\n\n"
             + content[-TAIL_CHARS:])
 
 
 def _header(handle: str, tool_name: str, original_len: int) -> str:
-    return (f"[ObservationPack: handle={handle} tool={tool_name} original_len={original_len}]\n"
-            f"This {tool_name} result was shortened to its first {HEAD_CHARS} and last {TAIL_CHARS} "
-            f"characters after being sent in full {FULL_SENDS_BEFORE_PROJECTION} times. If you need "
-            f"anything from the omitted middle, call obs_recall(handle=\"{handle}\", offset=N) instead "
+    return (f"[ObservationPack: handle={handle} tool={tool_name} original_len={original_len} "
+            f"refold_keep_recent={REFOLD_KEEP_RECENT}]\n"
+            f"This {tool_name} result was folded (ReFold/DeLoop) after repeated full sends: "
+            f"first {HEAD_CHARS} and last {TAIL_CHARS} characters shown, structural symbol "
+            f"lines from the omitted middle included where present. If you need anything "
+            f"from the omitted middle, call obs_recall(handle=\"{handle}\", offset=N) instead "
             f"of re-running the {tool_name} call or guessing.")
 
 
@@ -141,6 +238,9 @@ class HybridEngine(VccEngine):
         super().__init__(config=config, **overrides)
         self._obs_send_counts: Dict[str, int] = {}
         self._obs_archived: set[str] = set()
+        self._obs_order: List[str] = []  # distinct oversized handles, first-seen order (ReFold horizon)
+        self._obs_dedup_hits = 0
+        self._obs_query_guarded = 0
         self._obs_session_id = ""
         self._hyb_local_runs = 0
         self._hyb_cloud_runs = 0
@@ -186,6 +286,9 @@ class HybridEngine(VccEngine):
         self._obs_session_id = session_id or ""
         self._obs_send_counts.clear()
         self._obs_archived.clear()
+        self._obs_order.clear()
+        self._obs_dedup_hits = 0
+        self._obs_query_guarded = 0
         if not HybridEngine._PRUNED_THIS_PROCESS:
             HybridEngine._PRUNED_THIS_PROCESS = True
             _prune_old_archives()
@@ -196,7 +299,20 @@ class HybridEngine(VccEngine):
                        incoming_message=None, budget_tokens=0):
         if not request_messages:
             return None
+        # Query guard: latest user text (incoming message wins, else last user
+        # message in the request). Blocks overlapping it are never folded, so
+        # the model never loses the result it is currently being asked about.
+        latest_user = ""
+        if isinstance(incoming_message, str) and incoming_message.strip():
+            latest_user = incoming_message
+        else:
+            for msg in reversed(request_messages or []):
+                if isinstance(msg, dict) and msg.get("role") == "user" and isinstance(msg.get("content"), str):
+                    latest_user = msg["content"]
+                    break
+        query_terms = _query_terms(latest_user)
         changed = False
+        folds_this_pass = 0
         out: List[Dict[str, Any]] = []
         for msg in request_messages:
             content = msg.get("content") if isinstance(msg, dict) else None
@@ -205,17 +321,33 @@ class HybridEngine(VccEngine):
                     or content.startswith("[ObservationPack:")):
                 out.append(msg)
                 continue
-            handle = _make_handle(content)
-            if handle not in self._obs_archived and _archive(self._obs_session_id, handle, content):
+            # DeLoop: archive by canonical form, so whitespace-noise duplicates
+            # of an earlier result share one handle and one archive file.
+            canonical = _canonicalize(content)
+            handle = _make_handle(canonical)
+            if handle not in self._obs_order:
+                self._obs_order.append(handle)
+            elif handle in self._obs_archived:
+                self._obs_dedup_hits += 1
+            if handle not in self._obs_archived and _archive(self._obs_session_id, handle, canonical):
                 self._obs_archived.add(handle)
             count = self._obs_send_counts.get(handle, 0) + 1
             self._obs_send_counts[handle] = count
-            if count <= FULL_SENDS_BEFORE_PROJECTION or handle not in self._obs_archived:
+            if (handle not in self._obs_archived
+                    or not _fold_eligible(count, self._obs_order, handle)):
                 out.append(msg)
                 continue
+            if query_terms and _overlaps_query(canonical, query_terms):
+                self._obs_query_guarded += 1
+                out.append(msg)
+                continue
+            if folds_this_pass >= REFOLD_STRIDE:
+                out.append(msg)  # stride: defer remaining folds to the next pass
+                continue
+            folds_this_pass += 1
             tool_name = msg.get("tool_name") or msg.get("name") or "unknown"
             packed = dict(msg)
-            packed["content"] = _header(handle, tool_name, len(content)) + "\n" + _excerpt(content)
+            packed["content"] = _header(handle, tool_name, len(canonical)) + "\n" + _excerpt(canonical)
             out.append(packed)
             changed = True
         return out if changed else None
@@ -251,5 +383,9 @@ class HybridEngine(VccEngine):
             "obs_pack_archived": len(self._obs_archived),
             "obs_pack_projected": sum(1 for c in self._obs_send_counts.values()
                                       if c > FULL_SENDS_BEFORE_PROJECTION),
+            "obs_pack_distinct": len(self._obs_order),
+            "obs_pack_dedup_hits": self._obs_dedup_hits,
+            "obs_pack_query_guarded": self._obs_query_guarded,
+            "refold_keep_recent": REFOLD_KEEP_RECENT,
         })
         return status
