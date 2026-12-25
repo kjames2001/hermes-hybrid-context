@@ -32,7 +32,7 @@ When `context.engine` is set, Hermes adds the `context_engine` toolset to every 
 
 - The `compression:` section of `config.yaml` (threshold, protect_first_n, protect_last_n, ...) is honoured as usual.
 - vcc options go under `context.vcc`: `budget_ratio` (default 0.06), `min_budget_tokens` (1500), `max_budget_tokens` (8000), `fallback_to_llm` (true), `fast_anchors` (true).
-- Archives are written to `~/.hermes/obs-pack/<session_id>/<canonical sha256-16>.txt`, with fold bookkeeping (send counts, first-seen order, folded set; no tool output) in `_state.json` beside them. That state follows the conversation: it is carried across compaction rotation, restored when a new engine instance binds an existing session (agent-cache eviction, gateway restart), reset by `/new`, and restored by `/resume`. Files older than 30 days are deleted once per process. ReFold constants (`REFOLD_KEEP_RECENT`, `REFOLD_STRIDE`, `SYMBOL_BUDGET_LINES`, query-guard thresholds) are module constants in `engine.py`, not config keys, in this first version.
+- Archives are written to `~/.hermes/obs-pack/<session_id>/<canonical sha256-16>.txt`, with fold bookkeeping (send counts, first-seen order, folded set; no tool output) in `_state.json` beside them. That state follows the conversation: it is carried across compaction rotation (the archives still in use are rewritten into the new session's folder), restored when a new engine instance binds an existing session (agent-cache eviction, gateway restart), deleted by `/new` and `/reset` on the same session, and restored by `/resume`. It is rewritten only when something it records changes, send counts stop at the fold threshold, and once a day the state file and the archives a live conversation still uses are touched, so the 30-day prune never removes an archive that a fold points at. Files older than 30 days are deleted once per process. ReFold constants (`REFOLD_KEEP_RECENT`, `REFOLD_STRIDE`, `SYMBOL_BUDGET_LINES`, query-guard thresholds) are module constants in `engine.py`, not config keys, in this first version.
 
 ## Verify
 
@@ -63,7 +63,7 @@ The tests cover:
 - the auxiliary-window cap applying only on the cloud route;
 - packing and paged recall, including path-traversal rejection;
 - recall across session-id rotation;
-- fold state carried across compaction rotation, restored for a new engine on the same session, reset by `/new` and restored by `/resume`, plus corrupt-state and unsafe-session-id handling;
+- fold state carried across compaction rotation, restored for a new engine on the same session, cleared by a same-session `/new` and restored by `/resume`, written only on change, with capped counts, daily touching of live files (so the prune spares them), and corrupt-state and unsafe-session-id handling;
 - the ReFold keep-recent horizon, sticky folds (no oscillation), stride and the backlog valve, DeLoop canonical dedup, the query guard (memory-context stripping, Chinese bigrams), and symbol lines in folds, including escaped-JSON and line-numbered output;
 - the status fields.
 

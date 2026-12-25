@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import types
 import uuid
 from pathlib import Path
@@ -393,11 +394,67 @@ def test_new_session_and_resume():
 
 
 def test_same_id_reset_starts_clean():
+    # /reset on the same session id: the old conversation's folds must not
+    # come back, so the reset deletes the persisted state, not just memory.
     e, sid, req = _folded_engine()
+    state = Path(HOME) / "obs-pack" / sid / hyb.STATE_FILE
+    assert state.exists()
     e.on_session_reset()
     e.bind_session_state(session_db=None, session_id=sid)
-    assert _pattern(e, req) == ".."
-    assert make(LOCAL, sid)._obs_folded == set()  # stale file overwritten by the clean state
+    assert not state.exists()                 # cleared at the bind
+    assert _pattern(e, req) == ".."           # old conversation's folds do not come back
+    e2 = make(LOCAL, sid)                      # file rewritten by the clean state only
+    assert e2._obs_folded == set() and _pattern(e2, req) == ".."
+
+
+def test_state_written_only_on_change():
+    e, sid, req = _folded_engine()
+    state = Path(HOME) / "obs-pack" / sid / hyb.STATE_FILE
+    before = state.stat().st_mtime_ns
+    for _ in range(20):                          # steady state: nothing new, no rewrites
+        assert _pattern(e, req) == "F."
+    assert state.stat().st_mtime_ns == before
+    e.select_context(_multi_req(["N" * 9000]))  # a new oversized result: state moves
+    assert state.stat().st_mtime_ns != before
+
+
+def test_send_count_capped():
+    e = make(LOCAL)
+    req = _req("K" * 9000)
+    for _ in range(40):
+        e.select_context(req)
+    assert e._obs_send_counts[e._obs_order[0]] == hyb.SEND_COUNT_CAP
+    assert _pattern(e, req) == "F."              # still folds at the right pass
+    # A handle frozen at the cap stays eligible once it ages out of the recent 3.
+    newer = [f"L{i}-" + "z" * 5000 for i in range(3)]
+    e.select_context(_multi_req(["K" * 9000] + newer))
+    h = e._obs_order[0]
+    assert h not in e._obs_order[-3:] and h in e._obs_folded
+
+
+def test_live_files_touched_so_prune_spares_them():
+    e, sid, req = _folded_engine()
+    old = time.time() - 40 * 86400
+    d = Path(HOME) / "obs-pack" / sid
+    for f in (d / hyb.STATE_FILE, *d.glob("*.txt")):
+        os.utime(f, (old, old))
+    e._obs_touched.clear()
+    e.select_context(req)                        # first pass after a day: touch live files
+    fresh = time.time() - 60
+    for f in (d / hyb.STATE_FILE, *d.glob("*.txt")):
+        assert f.stat().st_mtime > fresh
+    hyb._prune_old_archives()
+    assert (d / hyb.STATE_FILE).exists() and list(d.glob("*.txt"))
+
+
+def test_rotation_rewrites_archives_into_child_folder():
+    e, sid, req = _folded_engine()
+    child = sid + "-child"
+    e.on_session_start(child, boundary_reason="compression", old_session_id=sid)
+    assert _pattern(e, req) == "F."
+    h = e._obs_order[0]
+    assert (Path(HOME) / "obs-pack" / child / f"{h}.txt").read_text().startswith("B")
+    assert hyb._load(child, h).startswith("B") and hyb._load(sid, h).startswith("B")
 
 
 def test_state_file_corrupt_or_unsafe_id():

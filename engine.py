@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -220,7 +221,13 @@ def _prune_old_archives() -> None:
 # eviction, gateway restart, hygiene's fresh per-run agent) and is carried
 # across compaction rotation. Only bookkeeping is stored, never tool output.
 STATE_FILE = "_state.json"
-STATE_VERSION = 1
+STATE_VERSION = 2  # 2: counts are capped at SEND_COUNT_CAP; files from v1 are ignored
+# A send count only matters until the handle's fold threshold, so it stops here:
+# counts that grow on every request would rewrite the state file every request.
+SEND_COUNT_CAP = FULL_SENDS_BEFORE_PROJECTION + REFOLD_KEEP_RECENT + 1
+# In-use archives and the state file are touched when older than this, so the
+# 30-day prune never removes an archive a live conversation's folds point at.
+REFRESH_AFTER_S = 24 * 3600
 
 
 def _state_dir(session_id: str) -> Optional[Path]:
@@ -248,6 +255,7 @@ def _load_state(session_id: str) -> Optional[Dict[str, Any]]:
         counts = {h: c for h, c in (data.get("counts") or {}).items()
                   if ok(h) and isinstance(c, int) and c > 0}
         folded = [h for h in data.get("folded", []) if ok(h)]
+        counts = {h: min(c, SEND_COUNT_CAP) for h, c in counts.items()}
         return {"order": list(dict.fromkeys(order)), "counts": counts, "folded": folded}
     except Exception as exc:
         logger.debug("obs-pack: state load for %s failed: %s", session_id, exc)
@@ -266,6 +274,37 @@ def _save_state(session_id: str, order: List[str], counts: Dict[str, int], folde
         tmp.replace(d / STATE_FILE)  # atomic: a crash never leaves a half-written state file
     except Exception as exc:
         logger.debug("obs-pack: state save for %s failed: %s", session_id, exc)
+
+
+def _clear_state(session_id: str) -> None:
+    d = _state_dir(session_id)
+    if d is None:
+        return
+    try:
+        (d / STATE_FILE).unlink(missing_ok=True)
+    except Exception as exc:
+        logger.debug("obs-pack: state clear for %s failed: %s", session_id, exc)
+
+
+def _touch_live_files(session_id: str, handles: List[str]) -> None:
+    """Keep the state file and the archives this request still uses younger
+    than the prune cutoff. Archives written in an earlier session directory
+    (after a rotation) are left alone: they stay reachable through recall's
+    cross-session lookup until they age out."""
+    d = _state_dir(session_id)
+    if d is None:
+        return
+    cutoff = time.time() - REFRESH_AFTER_S
+    try:
+        for f in [d / STATE_FILE] + [d / f"{h}.txt" for h in handles]:
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            if st.st_mtime < cutoff:
+                os.utime(f, None)
+    except Exception as exc:
+        logger.debug("obs-pack: touch for %s failed: %s", session_id, exc)
 
 
 def _excerpt(content: str) -> str:
@@ -347,6 +386,8 @@ class HybridEngine(VccEngine):
         self._obs_guard_cache: Dict[str, bool] = {}
         self._obs_session_id = ""
         self._obs_rotation_from: Optional[str] = None
+        self._obs_reset_pending = False  # on_session_reset ran; a same-id rebind clears the state file
+        self._obs_touched: Dict[str, float] = {}  # session id -> last live-file touch time
         super().__init__(config=config, **overrides)
         self._hyb_local_runs = 0
         self._hyb_cloud_runs = 0
@@ -435,9 +476,10 @@ class HybridEngine(VccEngine):
     def on_session_reset(self) -> None:
         super().on_session_reset()
         # /new, /reset: clean slate. A following bind to a different id loads
-        # that session's state (/resume); a same-id rebind keeps this clean
-        # state, and the next select_context overwrites the stale state file.
+        # that session's state (/resume); a same-id rebind must not bring the
+        # old conversation's folds back, so it also deletes the state file.
         self._obs_clear()
+        self._obs_reset_pending = True
 
     def bind_session_state(self, session_db: Any = None, session_id: str = "", *, persistence: Any = None) -> None:
         super().bind_session_state(session_db=session_db, session_id=session_id, persistence=persistence)
@@ -449,11 +491,18 @@ class HybridEngine(VccEngine):
             if not self._obs_order:
                 self._obs_restore(rotation_from)
             self._obs_session_id = new_id
+            # Rewrite the archives of the handles still in the request into the
+            # child session's folder (done lazily on the next pass): the parent
+            # folder's copies age out, and these are the ones kept live.
+            self._obs_archived.clear()
             self._obs_persist()
         elif new_id != self._obs_session_id:
             self._obs_clear()
             self._obs_session_id = new_id
             self._obs_restore(new_id)
+        elif self._obs_reset_pending:
+            _clear_state(new_id)
+        self._obs_reset_pending = False
         if not HybridEngine._PRUNED_THIS_PROCESS:
             HybridEngine._PRUNED_THIS_PROCESS = True
             _prune_old_archives()
@@ -495,6 +544,7 @@ class HybridEngine(VccEngine):
         slots: List[Optional[str]] = []          # per message: canonical handle or None
         tool_names: Dict[str, str] = {}
         seen_this_pass: set[str] = set()
+        state_changed = False                    # anything the state file records moved this pass
         for msg in request_messages:
             content = msg.get("content") if isinstance(msg, dict) else None
             if (not isinstance(msg, dict) or msg.get("role") != "tool"
@@ -516,6 +566,7 @@ class HybridEngine(VccEngine):
                     else:
                         self._obs_canon_text[handle] = canonical
                         self._obs_order.append(handle)
+                        state_changed = True
                     self._obs_raw_canon[raw] = handle
             handle = self._obs_raw_canon[raw]
             if handle is None:
@@ -526,10 +577,21 @@ class HybridEngine(VccEngine):
                 self._obs_archived.add(handle)
             if handle not in seen_this_pass:
                 seen_this_pass.add(handle)
-                self._obs_send_counts[handle] = self._obs_send_counts.get(handle, 0) + 1
+                # The count only matters up to the fold threshold; past the cap
+                # it is frozen, so a steady-state request changes nothing and
+                # the state file is not rewritten.
+                if self._obs_send_counts.get(handle, 0) < SEND_COUNT_CAP:
+                    self._obs_send_counts[handle] = self._obs_send_counts.get(handle, 0) + 1
+                    state_changed = True
             tool_names.setdefault(handle, msg.get("tool_name") or msg.get("name") or "unknown")
             slots.append(handle)
 
+        if self._obs_session_id and seen_this_pass \
+                and time.time() - self._obs_touched.get(self._obs_session_id, 0.0) > REFRESH_AFTER_S:
+            # At most once a day per session: keep the state file and the
+            # archives this request still uses younger than the prune cutoff.
+            self._obs_touched[self._obs_session_id] = time.time()
+            _touch_live_files(self._obs_session_id, sorted(seen_this_pass))
         # Fold decision per handle. Folds are sticky: re-expanding a folded
         # block would rewrite an earlier part of the request and invalidate
         # the provider prompt cache on every pass. The only exception is the
@@ -560,9 +622,11 @@ class HybridEngine(VccEngine):
             fold.update(new_candidates)
         else:
             fold.update(new_candidates[:REFOLD_STRIDE])
+        newly_folded = fold - self._obs_folded
         self._obs_folded.update(fold)
-        if seen_this_pass:
-            self._obs_persist()  # counts moved this pass; small JSON, atomic replace
+        state_changed = state_changed or bool(newly_folded)
+        if state_changed:
+            self._obs_persist()  # only when something it records moved; small JSON, atomic replace
 
         if not fold:
             return None
