@@ -205,8 +205,8 @@ def _prune_old_archives() -> None:
         for d in _archive_root().iterdir():
             if not d.is_dir():
                 continue
-            for f in d.glob("*.txt"):
-                if f.stat().st_mtime < cutoff:
+            for f in d.iterdir():
+                if f.is_file() and f.stat().st_mtime < cutoff:
                     f.unlink(missing_ok=True)
             if not any(d.iterdir()):
                 d.rmdir()
@@ -214,6 +214,58 @@ def _prune_old_archives() -> None:
         pass
     except Exception as exc:
         logger.debug("obs-pack: prune failed: %s", exc)
+
+
+# Fold state survives a new engine instance for the same session (agent-cache
+# eviction, gateway restart, hygiene's fresh per-run agent) and is carried
+# across compaction rotation. Only bookkeeping is stored, never tool output.
+STATE_FILE = "_state.json"
+STATE_VERSION = 1
+
+
+def _state_dir(session_id: str) -> Optional[Path]:
+    """Session dir for the state file, or None for an empty or unsafe id."""
+    if not session_id or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", session_id) or ".." in session_id:
+        return None
+    return _archive_root() / session_id
+
+
+def _load_state(session_id: str) -> Optional[Dict[str, Any]]:
+    d = _state_dir(session_id)
+    if d is None:
+        return None
+    try:
+        p = d / STATE_FILE
+        if not p.exists():
+            return None
+        data = json.loads(p.read_text(encoding="utf-8"))
+        hexchars = set("0123456789abcdef")
+        def ok(h: Any) -> bool:
+            return isinstance(h, str) and len(h) == 16 and set(h) <= hexchars
+        if not isinstance(data, dict) or data.get("v") != STATE_VERSION:
+            return None
+        order = [h for h in data.get("order", []) if ok(h)]
+        counts = {h: c for h, c in (data.get("counts") or {}).items()
+                  if ok(h) and isinstance(c, int) and c > 0}
+        folded = [h for h in data.get("folded", []) if ok(h)]
+        return {"order": list(dict.fromkeys(order)), "counts": counts, "folded": folded}
+    except Exception as exc:
+        logger.debug("obs-pack: state load for %s failed: %s", session_id, exc)
+        return None
+
+
+def _save_state(session_id: str, order: List[str], counts: Dict[str, int], folded: set) -> None:
+    d = _state_dir(session_id)
+    if d is None:
+        return
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        tmp = d / (STATE_FILE + ".tmp")
+        tmp.write_text(json.dumps({"v": STATE_VERSION, "order": order, "counts": counts,
+                                   "folded": sorted(folded)}), encoding="utf-8")
+        tmp.replace(d / STATE_FILE)  # atomic: a crash never leaves a half-written state file
+    except Exception as exc:
+        logger.debug("obs-pack: state save for %s failed: %s", session_id, exc)
 
 
 def _excerpt(content: str) -> str:
@@ -279,7 +331,9 @@ class HybridEngine(VccEngine):
 
     def __init__(self, *, config=None, **overrides: Any) -> None:
         self._hyb_aux_ceiling: Optional[int] = None
-        super().__init__(config=config, **overrides)
+        # ObservationPack state is set up BEFORE the base constructor, so a
+        # lifecycle hook (bind_session_state / on_session_reset) fired from it
+        # finds every attribute in place.
         self._obs_send_counts: Dict[str, int] = {}
         self._obs_archived: set[str] = set()
         self._obs_order: List[str] = []  # distinct oversized handles, first-seen order (ReFold horizon)
@@ -292,6 +346,8 @@ class HybridEngine(VccEngine):
         self._obs_guard_key: tuple = ()
         self._obs_guard_cache: Dict[str, bool] = {}
         self._obs_session_id = ""
+        self._obs_rotation_from: Optional[str] = None
+        super().__init__(config=config, **overrides)
         self._hyb_local_runs = 0
         self._hyb_cloud_runs = 0
 
@@ -330,10 +386,19 @@ class HybridEngine(VccEngine):
                                                    memory_context, bypass_cooldown)
 
     # ── Session ────────────────────────────────────────────────────────
+    #
+    # ObservationPack fold state (send counts, first-seen order, folded set)
+    # follows the CONVERSATION, not the engine instance or the session id:
+    #   - compaction rotation (on_session_start, boundary_reason="compression")
+    #     carries it from the parent session to the child;
+    #   - a new engine for an existing session (agent-cache eviction, gateway
+    #     restart, hygiene's fresh per-run agent) restores it from disk;
+    #   - /new, /reset (on_session_reset) and switching to another session
+    #     start clean, and /resume restores the resumed session's own state.
+    # Otherwise every rotation or restart re-sent each oversized result in
+    # full 2-5 more times before it folded again.
 
-    def bind_session_state(self, session_db: Any = None, session_id: str = "", *, persistence: Any = None) -> None:
-        super().bind_session_state(session_db=session_db, session_id=session_id, persistence=persistence)
-        self._obs_session_id = session_id or ""
+    def _obs_clear(self) -> None:
         self._obs_send_counts.clear()
         self._obs_archived.clear()
         self._obs_order.clear()
@@ -345,6 +410,50 @@ class HybridEngine(VccEngine):
         self._obs_guarded.clear()
         self._obs_guard_key = ()
         self._obs_guard_cache = {}
+
+    def _obs_restore(self, session_id: str) -> bool:
+        state = _load_state(session_id)
+        if not state:
+            return False
+        self._obs_order[:] = state["order"]
+        known = set(self._obs_order)
+        self._obs_send_counts.update({h: c for h, c in state["counts"].items() if h in known})
+        self._obs_folded.update(h for h in state["folded"] if h in known)
+        return True
+
+    def _obs_persist(self) -> None:
+        _save_state(self._obs_session_id, self._obs_order, self._obs_send_counts, self._obs_folded)
+
+    def on_session_start(self, session_id: str, **kwargs) -> None:
+        rotating = kwargs.get("boundary_reason") == "compression"
+        self._obs_rotation_from = (kwargs.get("old_session_id") or self._obs_session_id) if rotating else None
+        try:
+            super().on_session_start(session_id, **kwargs)
+        finally:
+            self._obs_rotation_from = None
+
+    def on_session_reset(self) -> None:
+        super().on_session_reset()
+        # /new, /reset: clean slate. A following bind to a different id loads
+        # that session's state (/resume); a same-id rebind keeps this clean
+        # state, and the next select_context overwrites the stale state file.
+        self._obs_clear()
+
+    def bind_session_state(self, session_db: Any = None, session_id: str = "", *, persistence: Any = None) -> None:
+        super().bind_session_state(session_db=session_db, session_id=session_id, persistence=persistence)
+        new_id = session_id or ""
+        rotation_from = getattr(self, "_obs_rotation_from", None)
+        if rotation_from is not None:
+            # Compaction rotation: same conversation under a new id. Keep the
+            # in-memory state; a fresh engine (no state yet) loads the parent's.
+            if not self._obs_order:
+                self._obs_restore(rotation_from)
+            self._obs_session_id = new_id
+            self._obs_persist()
+        elif new_id != self._obs_session_id:
+            self._obs_clear()
+            self._obs_session_id = new_id
+            self._obs_restore(new_id)
         if not HybridEngine._PRUNED_THIS_PROCESS:
             HybridEngine._PRUNED_THIS_PROCESS = True
             _prune_old_archives()
@@ -452,6 +561,8 @@ class HybridEngine(VccEngine):
         else:
             fold.update(new_candidates[:REFOLD_STRIDE])
         self._obs_folded.update(fold)
+        if seen_this_pass:
+            self._obs_persist()  # counts moved this pass; small JSON, atomic replace
 
         if not fold:
             return None

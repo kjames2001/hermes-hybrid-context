@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import types
+import uuid
 from pathlib import Path
 
 HOME = tempfile.mkdtemp(prefix="hyb-home-")
@@ -26,10 +27,11 @@ LOCAL = "http://192.168.1.50:8004/v1"
 CLOUD = "https://ollama.com/v1"
 
 
-def make(base_url):
+def make(base_url, session_id=None):
     e = hyb.HybridEngine()
     e.update_model(model="m", context_length=131072, base_url=base_url, api_key="x", provider="custom")
-    e.bind_session_state(session_db=None, session_id="s-test")
+    # Unique per engine: fold state persists on disk under the session id.
+    e.bind_session_state(session_db=None, session_id=session_id or f"s-{uuid.uuid4().hex[:12]}")
     return e
 
 
@@ -343,3 +345,67 @@ def test_packed_bytes_identical_across_passes():
     req = _req(big)
     outs = [e.select_context(req) for _ in range(8)]
     assert outs[6][2]["content"] == outs[7][2]["content"] and outs[6][2]["content"].startswith("[ObservationPack:")
+
+
+# ── fold state across session boundaries ──────────────────────────────
+
+def _folded_engine():
+    sid = f"s-{uuid.uuid4().hex[:12]}"
+    e = make(LOCAL, sid)
+    req = _req("B" * 9000)
+    assert [_pattern(e, req) for _ in range(6)][-1] == "F."
+    return e, sid, req
+
+
+def test_compaction_rotation_keeps_folds():
+    e, sid, req = _folded_engine()
+    child = sid + "-child"
+    e.on_session_start(child, boundary_reason="compression", old_session_id=sid)
+    assert e._obs_session_id == child
+    assert _pattern(e, req) == "F."  # was 2-5 full re-sends before the fix
+    assert (Path(HOME) / "obs-pack" / child / hyb.STATE_FILE).exists()
+
+
+def test_new_engine_same_session_restores():
+    # agent-cache eviction, gateway restart, hygiene's fresh per-run agent
+    _, sid, req = _folded_engine()
+    e2 = make(LOCAL, sid)
+    assert _pattern(e2, req) == "F."
+
+
+def test_fresh_engine_rotation_loads_parent_state():
+    _, sid, req = _folded_engine()
+    e2 = hyb.HybridEngine()
+    e2.update_model(model="m", context_length=131072, base_url=LOCAL, api_key="x", provider="custom")
+    e2.on_session_start(sid + "-c2", boundary_reason="compression", old_session_id=sid)
+    assert _pattern(e2, req) == "F."
+
+
+def test_new_session_and_resume():
+    e, sid, req = _folded_engine()
+    e.on_session_reset()                      # /new
+    other = f"s-{uuid.uuid4().hex[:12]}"
+    e.bind_session_state(session_db=None, session_id=other)
+    assert _pattern(e, req) == ".."           # new conversation: full sends again
+    e.on_session_reset()                      # /resume the first session
+    e.bind_session_state(session_db=None, session_id=sid)
+    assert _pattern(e, req) == "F."           # its own fold state comes back
+
+
+def test_same_id_reset_starts_clean():
+    e, sid, req = _folded_engine()
+    e.on_session_reset()
+    e.bind_session_state(session_db=None, session_id=sid)
+    assert _pattern(e, req) == ".."
+    assert make(LOCAL, sid)._obs_folded == set()  # stale file overwritten by the clean state
+
+
+def test_state_file_corrupt_or_unsafe_id():
+    sid = f"s-{uuid.uuid4().hex[:12]}"
+    d = Path(HOME) / "obs-pack" / sid
+    d.mkdir(parents=True, exist_ok=True)
+    (d / hyb.STATE_FILE).write_text("{not json")
+    e = make(LOCAL, sid)
+    assert e._obs_order == [] and _pattern(e, _req("C" * 9000)) == ".."
+    assert hyb._state_dir("../../etc") is None and hyb._state_dir("a/b") is None
+    assert hyb._load_state("../../etc") is None
