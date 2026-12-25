@@ -116,17 +116,35 @@ def _overlaps_query(content: str, terms: List[str]) -> bool:
 
 def _fold_eligible(count: int, order: List[str], handle: str,
                    keep_recent: int = REFOLD_KEEP_RECENT) -> bool:
-    """ReFold recency horizon. Once more than keep_recent distinct oversized
-    blocks exist, only blocks outside the keep_recent most recently first-seen
-    may fold (after FULL_SENDS_BEFORE_PROJECTION full sends). With few
-    distinct blocks, a handle must also survive keep_recent extra full sends
-    before folding, so the only big result in a session still folds eventually
-    instead of staying full forever."""
+    """ReFold recency horizon. Blocks outside the keep_recent most recently
+    first-seen fold after FULL_SENDS_BEFORE_PROJECTION full sends. Blocks
+    inside the keep_recent horizon get keep_recent extra full sends (so the
+    newest blocks are not folded before the model has used them), then fold
+    too. Without the extra-send rule the newest blocks would stay full
+    forever whenever exactly keep_recent + 1 distinct blocks exist."""
     if count <= FULL_SENDS_BEFORE_PROJECTION:
         return False
-    if len(order) > keep_recent:
-        return handle not in order[-keep_recent:]
-    return count > FULL_SENDS_BEFORE_PROJECTION + keep_recent
+    if handle in order[-keep_recent:]:
+        return count > FULL_SENDS_BEFORE_PROJECTION + keep_recent
+    return True
+
+
+def _message_text(message: Any) -> str:
+    """Text of a message whose content may be a plain string, a content-block
+    list (multimodal), or a dict carrying a content field."""
+    if isinstance(message, str):
+        return message
+    if isinstance(message, dict):
+        return _message_text(message.get("content", ""))
+    if isinstance(message, list):
+        parts = []
+        for block in message:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+        return "\n".join(parts)
+    return ""
 
 
 def _archive(session_id: str, handle: str, content: str) -> bool:
@@ -239,6 +257,8 @@ class HybridEngine(VccEngine):
         self._obs_send_counts: Dict[str, int] = {}
         self._obs_archived: set[str] = set()
         self._obs_order: List[str] = []  # distinct oversized handles, first-seen order (ReFold horizon)
+        self._obs_folded: set[str] = set()
+        self._obs_fold_offset = 0  # stride rotation start over the fold candidates
         self._obs_dedup_hits = 0
         self._obs_query_guarded = 0
         self._obs_session_id = ""
@@ -287,6 +307,8 @@ class HybridEngine(VccEngine):
         self._obs_send_counts.clear()
         self._obs_archived.clear()
         self._obs_order.clear()
+        self._obs_folded.clear()
+        self._obs_fold_offset = 0
         self._obs_dedup_hits = 0
         self._obs_query_guarded = 0
         if not HybridEngine._PRUNED_THIS_PROCESS:
@@ -302,54 +324,72 @@ class HybridEngine(VccEngine):
         # Query guard: latest user text (incoming message wins, else last user
         # message in the request). Blocks overlapping it are never folded, so
         # the model never loses the result it is currently being asked about.
-        latest_user = ""
-        if isinstance(incoming_message, str) and incoming_message.strip():
-            latest_user = incoming_message
-        else:
+        latest_user = _message_text(incoming_message)
+        if not latest_user.strip():
             for msg in reversed(request_messages or []):
-                if isinstance(msg, dict) and msg.get("role") == "user" and isinstance(msg.get("content"), str):
-                    latest_user = msg["content"]
-                    break
+                if isinstance(msg, dict) and msg.get("role") == "user":
+                    latest_user = _message_text(msg.get("content", ""))
+                    if latest_user.strip():
+                        break
         query_terms = _query_terms(latest_user)
-        changed = False
-        folds_this_pass = 0
-        out: List[Dict[str, Any]] = []
+
+        # Pass 1: canonicalize, archive, count sends, decide eligibility.
+        # Decisions are recorded per index; folding itself happens in pass 2
+        # so the stride cap can rotate across passes instead of always
+        # deferring the same trailing candidates.
+        decisions: List[Optional[Dict[str, Any]]] = []
         for msg in request_messages:
             content = msg.get("content") if isinstance(msg, dict) else None
             if (not isinstance(msg, dict) or msg.get("role") != "tool"
-                    or not isinstance(content, str) or len(content) < PACK_THRESHOLD_CHARS
-                    or content.startswith("[ObservationPack:")):
-                out.append(msg)
+                    or not isinstance(content, str) or content.startswith("[ObservationPack:")):
+                decisions.append(None)
                 continue
             # DeLoop: archive by canonical form, so whitespace-noise duplicates
             # of an earlier result share one handle and one archive file.
             canonical = _canonicalize(content)
+            if len(canonical) < PACK_THRESHOLD_CHARS:
+                decisions.append(None)
+                continue
             handle = _make_handle(canonical)
             if handle not in self._obs_order:
                 self._obs_order.append(handle)
-            elif handle in self._obs_archived:
+            elif handle in self._obs_archived and _make_handle(content) != handle:
                 self._obs_dedup_hits += 1
             if handle not in self._obs_archived and _archive(self._obs_session_id, handle, canonical):
                 self._obs_archived.add(handle)
             count = self._obs_send_counts.get(handle, 0) + 1
             self._obs_send_counts[handle] = count
-            if (handle not in self._obs_archived
-                    or not _fold_eligible(count, self._obs_order, handle)):
-                out.append(msg)
-                continue
-            if query_terms and _overlaps_query(canonical, query_terms):
+            eligible = handle in self._obs_archived and _fold_eligible(count, self._obs_order, handle)
+            guarded = bool(query_terms) and eligible and _overlaps_query(canonical, query_terms)
+            if guarded:
                 self._obs_query_guarded += 1
+            decisions.append({
+                "canonical": canonical, "handle": handle,
+                "tool_name": msg.get("tool_name") or msg.get("name") or "unknown",
+                "foldable": eligible and not guarded,
+            })
+
+        candidates = [i for i, d in enumerate(decisions) if d and d["foldable"]]
+        fold_at: set[int] = set()
+        if len(candidates) <= REFOLD_STRIDE:
+            fold_at = set(candidates)
+        elif candidates:
+            start = self._obs_fold_offset % len(candidates)
+            fold_at = {candidates[(start + k) % len(candidates)] for k in range(REFOLD_STRIDE)}
+            self._obs_fold_offset = (start + REFOLD_STRIDE) % len(candidates)
+
+        changed = bool(fold_at)
+        out: List[Dict[str, Any]] = []
+        for i, msg in enumerate(request_messages):
+            d = decisions[i]
+            if i not in fold_at or d is None:
                 out.append(msg)
                 continue
-            if folds_this_pass >= REFOLD_STRIDE:
-                out.append(msg)  # stride: defer remaining folds to the next pass
-                continue
-            folds_this_pass += 1
-            tool_name = msg.get("tool_name") or msg.get("name") or "unknown"
             packed = dict(msg)
-            packed["content"] = _header(handle, tool_name, len(canonical)) + "\n" + _excerpt(canonical)
+            packed["content"] = (_header(d["handle"], d["tool_name"], len(d["canonical"]))
+                                 + "\n" + _excerpt(d["canonical"]))
+            self._obs_folded.add(d["handle"])
             out.append(packed)
-            changed = True
         return out if changed else None
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
@@ -358,6 +398,8 @@ class HybridEngine(VccEngine):
     def handle_tool_call(self, name: str, args: Dict[str, Any], **kwargs: Any) -> str:
         if name != "obs_recall":
             return json.dumps({"error": f"Unknown tool: {name}"})
+        if not isinstance(args, dict):
+            args = {}
         handle = str(args.get("handle", "")).strip().lower()
         if not handle:
             return json.dumps({"error": "Missing 'handle' parameter"})
@@ -381,8 +423,7 @@ class HybridEngine(VccEngine):
             "hybrid_local_runs": self._hyb_local_runs,
             "hybrid_cloud_runs": self._hyb_cloud_runs,
             "obs_pack_archived": len(self._obs_archived),
-            "obs_pack_projected": sum(1 for c in self._obs_send_counts.values()
-                                      if c > FULL_SENDS_BEFORE_PROJECTION),
+            "obs_pack_projected": len(self._obs_folded),
             "obs_pack_distinct": len(self._obs_order),
             "obs_pack_dedup_hits": self._obs_dedup_hits,
             "obs_pack_query_guarded": self._obs_query_guarded,

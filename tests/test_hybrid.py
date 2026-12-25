@@ -147,6 +147,8 @@ def test_fold_eligible_horizon_unit():
     order = ["a", "b", "c", "d"]
     assert hyb._fold_eligible(3, order, "a")        # oldest, beyond keep-recent 3
     assert not hyb._fold_eligible(3, order, "d")    # most recent stays full
+    assert not hyb._fold_eligible(5, order, "d")    # recent horizon: needs > 2+3
+    assert hyb._fold_eligible(6, order, "d")        # ...then folds too
     assert not hyb._fold_eligible(2, order, "a")    # not yet seen full twice
     assert not hyb._fold_eligible(5, ["a"], "a")    # single distinct: needs > 2+3
     assert hyb._fold_eligible(6, ["a"], "a")
@@ -214,3 +216,71 @@ def test_symbol_lines_survive_in_fold():
     assert out is not None
     assert "[symbol lines from omitted middle" in out[2]["content"]
     assert "def secret_function():" in out[2]["content"] and "class SecretThing:" in out[2]["content"]
+
+
+def test_recent_handles_eventually_fold():
+    e = make(LOCAL)
+    bigs = [f"R{i}-" + chr(ord("a") + i) * 5000 for i in range(4)]
+    req = _multi_req(bigs)
+    assert e.select_context(req) is None
+    assert e.select_context(req) is None
+    out = e.select_context(req)  # pass 3: only the oldest folds
+    assert out[2]["content"].startswith("[ObservationPack:") and out[5]["content"] == bigs[3]
+    for _ in range(2):  # passes 4-5: recent 3 still inside the horizon
+        out = e.select_context(req)
+        assert out[5]["content"] == bigs[3]
+    e._obs_fold_offset = 0  # isolate the pass-6 stride check from earlier rotation
+    out = e.select_context(req)  # pass 6: all eligible, stride folds first 3
+    assert sum(1 for m in out if m["content"].startswith("[ObservationPack:")) == 3
+    assert out[5]["content"] == bigs[3]
+    out = e.select_context(req)  # pass 7: rotation reaches the deferred handle
+    assert out[5]["content"].startswith("[ObservationPack:")
+    assert e.get_status()["obs_pack_projected"] == 4
+
+
+def test_stride_rotates_across_passes():
+    e = make(LOCAL)
+    bigs = [f"S{i}-" + chr(ord("a") + i) * 5000 for i in range(7)]
+    req = _multi_req(bigs)
+    for _ in range(5):  # passes 1-5: only the 4 oldest are eligible
+        e.select_context(req)
+    e._obs_fold_offset = 0  # isolate the pass-6 stride check from earlier rotation
+    out = e.select_context(req)  # pass 6: all 7 eligible, stride folds first 3
+    assert [m["content"].startswith("[ObservationPack:") for m in out[2:]] == \
+        [True, True, True, False, False, False, False]
+    out = e.select_context(req)  # pass 7: rotation folds the next 3
+    assert [m["content"].startswith("[ObservationPack:") for m in out[2:]] == \
+        [False, False, False, True, True, True, False]
+
+
+def test_canonical_below_threshold_not_archived():
+    e = make(LOCAL)
+    big = "x" * 4000 + "\n\n\n" * 300  # raw 4900, canonical 4000
+    assert e.select_context(_req(big)) is None
+    assert e._obs_order == [] and e._obs_archived == set()
+
+
+def test_dedup_hits_only_for_whitespace_variants():
+    e = make(LOCAL)
+    big = "HEAD-MARK" + "q" * 5000
+    e.select_context(_req(big))
+    e.select_context(_req(big))  # exact repeat is not a canonical dedup
+    assert e.get_status()["obs_pack_dedup_hits"] == 0
+
+
+def test_query_guard_block_content_and_incoming_dict():
+    big = "zebraquill parser tokenizer module " * 200
+    block_user = [{"role": "system", "content": "sys"},
+                  {"role": "user", "content": [{"type": "text", "text": "inspect the zebraquill parser module and its tokenizer"}]},
+                  {"role": "tool", "tool_call_id": "t1", "name": "terminal", "content": big}]
+    e = make(LOCAL)
+    for _ in range(6):
+        assert e.select_context(block_user) is None
+    e2 = make(LOCAL)
+    for _ in range(6):
+        assert e2.select_context(_multi_req([big]), incoming_message={"content": "inspect the zebraquill parser module and its tokenizer"}) is None
+
+
+def test_obs_recall_non_dict_args():
+    e = make(LOCAL)
+    assert "error" in json.loads(e.handle_tool_call("obs_recall", None))
