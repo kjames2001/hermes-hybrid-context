@@ -29,7 +29,8 @@ ARCHIVE_MAX_AGE_DAYS = 30
 # ReFold / DeLoop constants (adapted from jonidimo/sfoltire, AGPL-3.0-only;
 # mechanisms only, reimplemented in Python for this MIT plugin).
 REFOLD_KEEP_RECENT = 3        # distinct oversized blocks kept full by recency horizon
-REFOLD_STRIDE = 3             # max folds per select_context pass (prefix-cache churn guard)
+REFOLD_STRIDE = 3             # max NEW folds per select_context pass (prefix-cache churn guard)
+REFOLD_PENDING_MAX_CHARS = 24_000  # valve: if deferred folds exceed this, fold the whole backlog now
 SYMBOL_BUDGET_LINES = 20      # structural lines kept from the omitted middle of a fold
 QUERY_GUARD_MIN_TERMS = 2     # distinct latest-user terms that must appear in a block
 QUERY_GUARD_MIN_OVERLAP = 0.20  # ...and cover at least this share of the query terms
@@ -39,6 +40,11 @@ _QUERY_STOPWORDS = frozenset({
     "can", "could", "should", "would", "have", "has", "had", "not", "but",
     "all", "any", "use", "using", "used", "get", "got", "set", "now",
 })
+# Line-number prefixes from read_file ("   12|...") and cat -n ("    12\t...").
+_LINE_NUMBER_PREFIX = re.compile(r"^\s*\d+[|\t:]")
+# Text Hermes appends to the user turn that is not the user's request.
+_INJECTED_CONTEXT = re.compile(r"<memory-context>.*?(?:</memory-context>|\Z)", re.S)
+_CJK_RUN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
 _SYMBOL_PATTERNS = (
     re.compile(r"^\s*(def |class |async def |fn |pub |export |function )"),
     re.compile(r"^\s*(import |from \S+ import |#include |use \S+;)"),
@@ -80,14 +86,22 @@ def _canonicalize(content: str) -> str:
 def _symbol_lines(content: str, limit: int = SYMBOL_BUDGET_LINES) -> List[str]:
     """Structural lines (defs, imports, JSON keys, headings, ...) from the
     omitted middle of a fold, so the model keeps structural knowledge without
-    the full text. Deduped, order-preserving, each line truncated to 120 chars."""
+    the full text. Deduped, order-preserving, each line truncated to 120 chars.
+
+    Many Hermes tool results are single-line JSON whose embedded text carries
+    escaped newlines (``\\n``), and read_file / cat -n prefix every line with
+    a line number; both are unwrapped before matching, or nothing would match."""
+    if content.count("\\n") > content.count("\n"):
+        content = content.replace("\\r\\n", "\n").replace("\\n", "\n")
+        content = content.replace("\\t", "\t").replace('\\"', '"')
     seen: set[str] = set()
     out: List[str] = []
     for line in content.split("\n"):
+        body = _LINE_NUMBER_PREFIX.sub("", line, count=1)
         stripped = line.strip()
         if not stripped or stripped in seen:
             continue
-        if any(p.match(line) for p in _SYMBOL_PATTERNS):
+        if any(p.match(body) for p in _SYMBOL_PATTERNS):
             seen.add(stripped)
             out.append(stripped[:120])
             if len(out) >= limit:
@@ -96,21 +110,33 @@ def _symbol_lines(content: str, limit: int = SYMBOL_BUDGET_LINES) -> List[str]:
 
 
 def _query_terms(text: str) -> List[str]:
-    """Content words of a user message: lowercase, length >= 3, stopwords out."""
+    """Content words of the user's request: Latin words (lowercase, length
+    >= 3, stopwords out) plus CJK bigrams, since Chinese has no spaces.
+    Injected <memory-context> recall is removed first: it is not the user's
+    request, and its ~100+ terms would dilute the overlap ratio so far that
+    the guard could never fire."""
+    text = _INJECTED_CONTEXT.sub(" ", text or "")
     terms = [t for t in re.findall(r"[a-z0-9_][a-z0-9_-]*", text.lower())
              if len(t) >= 3 and t not in _QUERY_STOPWORDS]
-    # de-duplicate, preserve order
-    return list(dict.fromkeys(terms))
+    for run in _CJK_RUN.findall(text):
+        terms.extend(run[i:i + 2] for i in range(len(run) - 1))
+    return list(dict.fromkeys(terms))  # de-duplicate, preserve order
 
 
 def _overlaps_query(content: str, terms: List[str]) -> bool:
     """Query guard: a block touching the latest user message is not folded.
-    Requires at least QUERY_GUARD_MIN_TERMS distinct terms present as words,
-    covering QUERY_GUARD_MIN_OVERLAP of the query's content words."""
+    Requires at least QUERY_GUARD_MIN_TERMS distinct terms present (Latin as
+    whole words, CJK bigrams as substrings), covering QUERY_GUARD_MIN_OVERLAP
+    of the query's terms."""
     if len(terms) < QUERY_GUARD_MIN_TERMS:
         return False
     lowered = content.lower()
-    hits = sum(1 for t in terms if re.search(rf"\b{re.escape(t)}\b", lowered))
+    hits = 0
+    for t in terms:
+        if _CJK_RUN.fullmatch(t):
+            hits += t in content
+        elif t in lowered and re.search(rf"(?<![a-z0-9_]){re.escape(t)}(?![a-z0-9_])", lowered):
+            hits += 1
     return hits >= QUERY_GUARD_MIN_TERMS and hits / len(terms) >= QUERY_GUARD_MIN_OVERLAP
 
 
@@ -257,10 +283,14 @@ class HybridEngine(VccEngine):
         self._obs_send_counts: Dict[str, int] = {}
         self._obs_archived: set[str] = set()
         self._obs_order: List[str] = []  # distinct oversized handles, first-seen order (ReFold horizon)
-        self._obs_folded: set[str] = set()
-        self._obs_fold_offset = 0  # stride rotation start over the fold candidates
+        self._obs_folded: set[str] = set()  # sticky: once folded, a handle stays folded
+        self._obs_raw_canon: Dict[str, Optional[str]] = {}  # raw sha16 -> canonical handle (None: below threshold)
+        self._obs_canon_text: Dict[str, str] = {}  # canonical handle -> canonical text
+        self._obs_packed: Dict[tuple, str] = {}  # (handle, tool name) -> folded text
         self._obs_dedup_hits = 0
-        self._obs_query_guarded = 0
+        self._obs_guarded: set[str] = set()
+        self._obs_guard_key: tuple = ()
+        self._obs_guard_cache: Dict[str, bool] = {}
         self._obs_session_id = ""
         self._hyb_local_runs = 0
         self._hyb_cloud_runs = 0
@@ -308,14 +338,32 @@ class HybridEngine(VccEngine):
         self._obs_archived.clear()
         self._obs_order.clear()
         self._obs_folded.clear()
-        self._obs_fold_offset = 0
+        self._obs_raw_canon.clear()
+        self._obs_canon_text.clear()
+        self._obs_packed.clear()
         self._obs_dedup_hits = 0
-        self._obs_query_guarded = 0
+        self._obs_guarded.clear()
+        self._obs_guard_key = ()
+        self._obs_guard_cache = {}
         if not HybridEngine._PRUNED_THIS_PROCESS:
             HybridEngine._PRUNED_THIS_PROCESS = True
             _prune_old_archives()
 
     # ── ObservationPack projection ─────────────────────────────────────
+
+    def _guard_hit(self, handle: str, terms: List[str]) -> bool:
+        """Query-guard verdict, cached per handle for the current term set.
+        Terms change once per user turn while select_context runs on every
+        request of a tool loop, so each block is scanned once per turn."""
+        key = tuple(terms)
+        if key != self._obs_guard_key:
+            self._obs_guard_key = key
+            self._obs_guard_cache = {}
+        hit = self._obs_guard_cache.get(handle)
+        if hit is None:
+            hit = _overlaps_query(self._obs_canon_text[handle], terms)
+            self._obs_guard_cache[handle] = hit
+        return hit
 
     def select_context(self, request_messages, *, conversation_messages=None,
                        incoming_message=None, budget_tokens=0):
@@ -333,64 +381,96 @@ class HybridEngine(VccEngine):
                         break
         query_terms = _query_terms(latest_user)
 
-        # Pass 1: canonicalize, archive, count sends, decide eligibility.
-        # Decisions are recorded per index; folding itself happens in pass 2
-        # so the stride cap can rotate across passes instead of always
-        # deferring the same trailing candidates.
-        decisions: List[Optional[Dict[str, Any]]] = []
+        # Pass 1: canonicalize (memoized by raw hash), archive, count one send
+        # per distinct handle per pass, and decide eligibility per handle.
+        slots: List[Optional[str]] = []          # per message: canonical handle or None
+        tool_names: Dict[str, str] = {}
+        seen_this_pass: set[str] = set()
         for msg in request_messages:
             content = msg.get("content") if isinstance(msg, dict) else None
             if (not isinstance(msg, dict) or msg.get("role") != "tool"
-                    or not isinstance(content, str) or content.startswith("[ObservationPack:")):
-                decisions.append(None)
+                    or not isinstance(content, str) or len(content) < PACK_THRESHOLD_CHARS
+                    or content.startswith("[ObservationPack:")):
+                slots.append(None)  # canonical text is never longer than the raw text
                 continue
-            # DeLoop: archive by canonical form, so whitespace-noise duplicates
-            # of an earlier result share one handle and one archive file.
-            canonical = _canonicalize(content)
-            if len(canonical) < PACK_THRESHOLD_CHARS:
-                decisions.append(None)
+            raw = _make_handle(content)
+            if raw not in self._obs_raw_canon:
+                # DeLoop: archive by canonical form, so whitespace-noise
+                # duplicates of an earlier result share one handle and file.
+                canonical = _canonicalize(content)
+                if len(canonical) < PACK_THRESHOLD_CHARS:
+                    self._obs_raw_canon[raw] = None
+                else:
+                    handle = _make_handle(canonical)
+                    if handle in self._obs_canon_text:
+                        self._obs_dedup_hits += 1  # a new whitespace variant of a known result
+                    else:
+                        self._obs_canon_text[handle] = canonical
+                        self._obs_order.append(handle)
+                    self._obs_raw_canon[raw] = handle
+            handle = self._obs_raw_canon[raw]
+            if handle is None:
+                slots.append(None)
                 continue
-            handle = _make_handle(canonical)
-            if handle not in self._obs_order:
-                self._obs_order.append(handle)
-            elif handle in self._obs_archived and _make_handle(content) != handle:
-                self._obs_dedup_hits += 1
-            if handle not in self._obs_archived and _archive(self._obs_session_id, handle, canonical):
+            if handle not in self._obs_archived and _archive(self._obs_session_id, handle,
+                                                              self._obs_canon_text[handle]):
                 self._obs_archived.add(handle)
-            count = self._obs_send_counts.get(handle, 0) + 1
-            self._obs_send_counts[handle] = count
-            eligible = handle in self._obs_archived and _fold_eligible(count, self._obs_order, handle)
-            guarded = bool(query_terms) and eligible and _overlaps_query(canonical, query_terms)
-            if guarded:
-                self._obs_query_guarded += 1
-            decisions.append({
-                "canonical": canonical, "handle": handle,
-                "tool_name": msg.get("tool_name") or msg.get("name") or "unknown",
-                "foldable": eligible and not guarded,
-            })
+            if handle not in seen_this_pass:
+                seen_this_pass.add(handle)
+                self._obs_send_counts[handle] = self._obs_send_counts.get(handle, 0) + 1
+            tool_names.setdefault(handle, msg.get("tool_name") or msg.get("name") or "unknown")
+            slots.append(handle)
 
-        candidates = [i for i, d in enumerate(decisions) if d and d["foldable"]]
-        fold_at: set[int] = set()
-        if len(candidates) <= REFOLD_STRIDE:
-            fold_at = set(candidates)
-        elif candidates:
-            start = self._obs_fold_offset % len(candidates)
-            fold_at = {candidates[(start + k) % len(candidates)] for k in range(REFOLD_STRIDE)}
-            self._obs_fold_offset = (start + REFOLD_STRIDE) % len(candidates)
+        # Fold decision per handle. Folds are sticky: re-expanding a folded
+        # block would rewrite an earlier part of the request and invalidate
+        # the provider prompt cache on every pass. The only exception is the
+        # query guard, which re-expands a block the user is asking about now.
+        # REFOLD_STRIDE caps NEW folds per pass, oldest first-seen first.
+        fold: set[str] = set()
+        new_candidates: List[str] = []
+        for handle in seen_this_pass:
+            if handle not in self._obs_archived:
+                continue
+            sticky = handle in self._obs_folded
+            if not sticky and not _fold_eligible(self._obs_send_counts[handle], self._obs_order, handle):
+                continue
+            if query_terms and self._guard_hit(handle, query_terms):
+                self._obs_guarded.add(handle)
+                continue
+            if sticky:
+                fold.add(handle)
+            else:
+                new_candidates.append(handle)
+        new_candidates.sort(key=self._obs_order.index)
+        deferred = new_candidates[REFOLD_STRIDE:]
+        if sum(len(self._obs_canon_text[h]) for h in deferred) > REFOLD_PENDING_MAX_CHARS:
+            # Valve (sfoltire pending_max_chars): a large backlog, e.g. after a
+            # resume or restart, folds in one pass. Trickling it at STRIDE per
+            # pass would keep the context bloated and still churn the cache
+            # on every one of those passes.
+            fold.update(new_candidates)
+        else:
+            fold.update(new_candidates[:REFOLD_STRIDE])
+        self._obs_folded.update(fold)
 
-        changed = bool(fold_at)
+        if not fold:
+            return None
         out: List[Dict[str, Any]] = []
-        for i, msg in enumerate(request_messages):
-            d = decisions[i]
-            if i not in fold_at or d is None:
+        for msg, handle in zip(request_messages, slots):
+            if handle is None or handle not in fold:
                 out.append(msg)
                 continue
+            key = (handle, tool_names[handle])
+            packed_text = self._obs_packed.get(key)
+            if packed_text is None:  # deterministic, so cached: identical bytes every pass
+                canonical = self._obs_canon_text[handle]
+                packed_text = (_header(handle, tool_names[handle], len(canonical))
+                               + "\n" + _excerpt(canonical))
+                self._obs_packed[key] = packed_text
             packed = dict(msg)
-            packed["content"] = (_header(d["handle"], d["tool_name"], len(d["canonical"]))
-                                 + "\n" + _excerpt(d["canonical"]))
-            self._obs_folded.add(d["handle"])
+            packed["content"] = packed_text
             out.append(packed)
-        return out if changed else None
+        return out
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
         return [_OBS_RECALL_SCHEMA]
@@ -426,7 +506,7 @@ class HybridEngine(VccEngine):
             "obs_pack_projected": len(self._obs_folded),
             "obs_pack_distinct": len(self._obs_order),
             "obs_pack_dedup_hits": self._obs_dedup_hits,
-            "obs_pack_query_guarded": self._obs_query_guarded,
+            "obs_pack_query_guarded": len(self._obs_guarded),
             "refold_keep_recent": REFOLD_KEEP_RECENT,
         })
         return status

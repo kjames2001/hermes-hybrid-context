@@ -218,39 +218,50 @@ def test_symbol_lines_survive_in_fold():
     assert "def secret_function():" in out[2]["content"] and "class SecretThing:" in out[2]["content"]
 
 
+def _pattern(e, req):
+    out = e.select_context(req) or req
+    return "".join("F" if m["content"].startswith("[ObservationPack:") else "." for m in out[2:])
+
+
 def test_recent_handles_eventually_fold():
     e = make(LOCAL)
     bigs = [f"R{i}-" + chr(ord("a") + i) * 5000 for i in range(4)]
     req = _multi_req(bigs)
-    assert e.select_context(req) is None
-    assert e.select_context(req) is None
-    out = e.select_context(req)  # pass 3: only the oldest folds
-    assert out[2]["content"].startswith("[ObservationPack:") and out[5]["content"] == bigs[3]
-    for _ in range(2):  # passes 4-5: recent 3 still inside the horizon
-        out = e.select_context(req)
-        assert out[5]["content"] == bigs[3]
-    e._obs_fold_offset = 0  # isolate the pass-6 stride check from earlier rotation
-    out = e.select_context(req)  # pass 6: all eligible, stride folds first 3
-    assert sum(1 for m in out if m["content"].startswith("[ObservationPack:")) == 3
-    assert out[5]["content"] == bigs[3]
-    out = e.select_context(req)  # pass 7: rotation reaches the deferred handle
-    assert out[5]["content"].startswith("[ObservationPack:")
+    # oldest folds at pass 3; the 3 recent stay full until pass 6, then fold too
+    assert [_pattern(e, req) for _ in range(7)] == \
+        ["....", "....", "F...", "F...", "F...", "FFFF", "FFFF"]
     assert e.get_status()["obs_pack_projected"] == 4
 
 
-def test_stride_rotates_across_passes():
+def test_folds_are_sticky_never_oscillate():
+    # Regression: a rotating stride re-expanded folded blocks on later passes,
+    # rewriting earlier request bytes and invalidating the prompt cache.
     e = make(LOCAL)
     bigs = [f"S{i}-" + chr(ord("a") + i) * 5000 for i in range(7)]
     req = _multi_req(bigs)
-    for _ in range(5):  # passes 1-5: only the 4 oldest are eligible
-        e.select_context(req)
-    e._obs_fold_offset = 0  # isolate the pass-6 stride check from earlier rotation
-    out = e.select_context(req)  # pass 6: all 7 eligible, stride folds first 3
-    assert [m["content"].startswith("[ObservationPack:") for m in out[2:]] == \
-        [True, True, True, False, False, False, False]
-    out = e.select_context(req)  # pass 7: rotation folds the next 3
-    assert [m["content"].startswith("[ObservationPack:") for m in out[2:]] == \
-        [False, False, False, True, True, True, False]
+    seq = [_pattern(e, req) for _ in range(9)]
+    assert seq == [".......", ".......", "FFF....", "FFFF...", "FFFF...",
+                   "FFFFFFF", "FFFFFFF", "FFFFFFF", "FFFFFFF"]
+    for prev, cur in zip(seq, seq[1:]):  # a fold never turns back into full text
+        assert all(not (p == "F" and c == ".") for p, c in zip(prev, cur))
+
+
+def test_query_guard_reexpands_then_refolds():
+    e = make(LOCAL)
+    big = "zebraquill parser tokenizer module " * 200
+    plain = _multi_req([big], user="go")
+    assert [_pattern(e, plain) for _ in range(6)][-1] == "F"
+    ask = _multi_req([big], user="inspect the zebraquill parser module and its tokenizer")
+    assert _pattern(e, ask) == "."      # user asks about it: full text again
+    assert _pattern(e, plain) == "F"    # topic moves on: sticky fold resumes
+
+
+def test_send_counted_once_per_pass_for_duplicates():
+    e = make(LOCAL)
+    big = "D" * 5000
+    req = _multi_req([big, big])  # same result twice in one request
+    e.select_context(req)
+    assert e._obs_send_counts[e._obs_order[0]] == 1
 
 
 def test_canonical_below_threshold_not_archived():
@@ -284,3 +295,51 @@ def test_query_guard_block_content_and_incoming_dict():
 def test_obs_recall_non_dict_args():
     e = make(LOCAL)
     assert "error" in json.loads(e.handle_tool_call("obs_recall", None))
+
+
+def test_symbol_lines_in_escaped_json_and_numbered_lines():
+    # Real Hermes tool results: single-line JSON with escaped newlines, and
+    # read_file / cat -n line-number prefixes. Both matched nothing before.
+    body = "\n".join(f"{i:>6}|def fn_{i}():" if i % 50 == 0 else f"{i:>6}|    x = {i}"
+                     for i in range(1, 400))
+    assert len(hyb._symbol_lines(body)) == 7
+    wrapped = json.dumps({"content": body})
+    assert "\n" not in wrapped
+    syms = hyb._symbol_lines(wrapped)
+    assert len(syms) == 7 and syms[0].endswith("def fn_50():")
+    catn = "\n".join(f"{i:>6}\tclass C{i}:" if i % 100 == 0 else f"{i:>6}\tpass" for i in range(1, 300))
+    assert len(hyb._symbol_lines(catn)) == 2
+
+
+def test_query_terms_strip_memory_context():
+    user = ("review zebraquill parser\n\n<memory-context>\n[System note: recalled]\n"
+            + " ".join(f"recallterm{i}" for i in range(150)) + "\n</memory-context>")
+    terms = hyb._query_terms(user)
+    assert terms == ["review", "zebraquill", "parser"]
+    big = "zebraquill parser output " * 300
+    assert hyb._overlaps_query(big, terms)  # would be 2/153 < 20% with the recall left in
+
+
+def test_query_terms_cjk_bigrams():
+    terms = hyb._query_terms("检查仓库代码")
+    assert terms == ["检查", "查仓", "仓库", "库代", "代码"]
+    assert hyb._overlaps_query("这个仓库的代码有问题 " * 500, terms)
+    assert not hyb._overlaps_query("nothing relevant here " * 500, terms)
+
+
+def test_pending_valve_folds_large_backlog_at_once():
+    # Resume/restart: many old results become eligible together. Without the
+    # valve they would trickle out at REFOLD_STRIDE per pass.
+    e = make(LOCAL)
+    bigs = [f"V{i:02d}-" + chr(ord("a") + i) * 5000 for i in range(12)]
+    req = _multi_req(bigs)
+    seq = [_pattern(e, req) for _ in range(3)]
+    assert seq[2] == "F" * 9 + "..."  # 9 eligible, 6 deferred x 5 KB > 24 KB: all 9 fold
+
+
+def test_packed_bytes_identical_across_passes():
+    e = make(LOCAL)
+    big = "P" * 9000
+    req = _req(big)
+    outs = [e.select_context(req) for _ in range(8)]
+    assert outs[6][2]["content"] == outs[7][2]["content"] and outs[6][2]["content"].startswith("[ObservationPack:")
